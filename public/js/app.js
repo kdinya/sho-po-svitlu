@@ -276,7 +276,7 @@ const DEFAULT_FALLBACK_QUEUES = ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1"
 function availableQueues(scheduleData = data) {
   const queues = new Set();
   (Array.isArray(scheduleData?.knownQueues) ? scheduleData.knownQueues : []).forEach((queue) => {
-    if (/^[1-6]\.[12]$/.test(queue)) queues.add(queue);
+    if (/^\d{1,3}\.\d{1,2}$/.test(queue)) queues.add(queue);
   });
   Object.values(scheduleData?.schedules || {}).forEach((day) => {
     Object.keys(day?.queues || {}).forEach((queue) => queues.add(queue));
@@ -546,6 +546,24 @@ const BUILTIN_SOURCES = [
     sourcePage: "https://www.cherkasyoblenergo.com/media?category=news&lang=uk",
     isDefault: true,
   },
+  {
+    name: "Миколаївобленерго · офіційний графік",
+    url: "https://off.energy.mk.ua/api/v2/schedule/active",
+    username: "source-mykolaiv",
+    region: "Миколаївська область",
+    sourceLabel: "Офіційний сайт Миколаївобленерго",
+    sourcePage: "https://off.energy.mk.ua/",
+    isDefault: true,
+  },
+  {
+    name: "Львівобленерго · офіційний графік",
+    url: "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic",
+    username: "source-lviv",
+    region: "Львівська область",
+    sourceLabel: "Офіційний сайт Львівобленерго",
+    sourcePage: "https://www.loe.lviv.ua/",
+    isDefault: true,
+  },
 ];
 
 const REGION_CHANNELS = {
@@ -553,6 +571,8 @@ const REGION_CHANNELS = {
   "Сумська область": BUILTIN_SOURCES.filter((item) => item.region === "Сумська область"),
   "Дніпропетровська область": BUILTIN_SOURCES.filter((item) => item.region === "Дніпропетровська область"),
   "Черкаська область": BUILTIN_SOURCES.filter((item) => item.region === "Черкаська область"),
+  "Миколаївська область": BUILTIN_SOURCES.filter((item) => item.region === "Миколаївська область"),
+  "Львівська область": BUILTIN_SOURCES.filter((item) => item.region === "Львівська область"),
 };
 
 function findKnownSource(username) {

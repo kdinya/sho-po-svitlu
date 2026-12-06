@@ -1,5 +1,6 @@
 export const QUEUE_NAME_MAX_LENGTH = 24;
-const QUEUE_ID_PATTERN = /^[1-6]\.[12]$/;
+// Набір черг залежить від оператора (наприклад, ДнЕМ має 18 черг 1.1–18.1).
+const QUEUE_ID_PATTERN = /^\d{1,3}\.\d{1,2}$/;
 
 export function normalizeQueueNames(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};

@@ -6,10 +6,12 @@ test("normalizeQueueNames keeps valid queue labels, trims them, and ignores empt
   assert.deepEqual(normalizeQueueNames({
     "6.2": "  Дім  ",
     "3.2": "Гараж",
-    "7.1": "Invalid queue",
+    "7.1": "Другий оператор",
+    "x.1": "Invalid queue",
+    "1.100": "Invalid subqueue",
     "6.1": "   ",
     "2.1": 3,
-  }), { "6.2": "Дім", "3.2": "Гараж" });
+  }), { "6.2": "Дім", "3.2": "Гараж", "7.1": "Другий оператор" });
 });
 
 test("normalizeQueueNames limits names by Unicode characters, not UTF-16 units", () => {

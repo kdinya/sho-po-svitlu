@@ -6,7 +6,7 @@ const DEFAULT_FALLBACK_QUEUES = ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1"
 function availableQueues(scheduleData) {
   const queues = new Set();
   (Array.isArray(scheduleData?.knownQueues) ? scheduleData.knownQueues : []).forEach((queue) => {
-    if (/^[1-6]\.[12]$/.test(queue)) queues.add(queue);
+    if (/^\d{1,3}\.\d{1,2}$/.test(queue)) queues.add(queue);
   });
   Object.values(scheduleData?.schedules || {}).forEach((day) => {
     Object.keys(day?.queues || {}).forEach((queue) => queues.add(queue));
@@ -145,4 +145,10 @@ test("налаштування автооновлення: за замовчув
   assert.equal(sanitizeInterval(10), 30);
   assert.equal(sanitizeInterval("abc"), 30);
   assert.equal(sanitizeInterval(-1), 30);
+});
+
+test("availableQueues: підтримує нестандартні набори черг (18 черг ДнЕМ) із числовим сортуванням", () => {
+  const names = Array.from({ length: 18 }, (_, index) => `${index + 1}.1`);
+  const data = { knownQueues: [...names].reverse(), schedules: {} };
+  assert.deepEqual(availableQueues(data), names);
 });

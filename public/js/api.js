@@ -18,6 +18,8 @@ const OFFICIAL_SCHEDULE_SOURCES = [
   { username: "source-dnipro-dtem", url: "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/3/dsos/301/planned-outages" },
   { username: "source-dnipro-cek", url: "https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/3/dsos/303/planned-outages" },
   { username: "source-cherkasy", url: "https://www.cherkasyoblenergo.com/api/v1/posts/main?lang=uk&limit=10" },
+  { username: "source-mykolaiv", url: "https://off.energy.mk.ua/api/v2/schedule/active" },
+  { username: "source-lviv", url: "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic" },
 ];
 
 export function normalizeChannelInput(input) {
