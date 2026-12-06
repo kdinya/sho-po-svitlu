@@ -7,7 +7,7 @@
 3. **Communicate with the owner in Ukrainian.** Keep progress and completion reports concise and factual.
 4. **For app visits or tests, use the designated non-counted test profile.**
 5. **Keep repository history clean.** Do not add AI attribution, watermarks, generated-by notices, or AI-related commit trailers to source files or commit messages.
-6. **Use the owner's GitHub identity for commits:** `Denys <111563751+kdinya@users.noreply.github.com>`. Never invent or substitute another author identity.
+6. **Publish as the owner's GitHub author, Kdinya lab:** use `Kdinya lab <111563751+kdinya@users.noreply.github.com>` as the author of every commit, so that commits and squash-merged pull requests show the same GitHub author. Never invent or substitute another author identity.
 7. **Keep this entire instruction file in English.** Do not add or translate any part of it into another language.
 
 ## 2. Source of truth and Git workflow
