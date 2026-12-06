@@ -12,7 +12,7 @@ binding = "KV_BINDING"
 id = "2c01d95203644d18b5091ebc1427b55a"
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["0 * * * *"]
 
 [[durable_objects.bindings]]
 name = "COMPLETED_SETUP_COUNTER"

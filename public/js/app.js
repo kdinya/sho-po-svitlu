@@ -1869,6 +1869,8 @@ if (els.completedNicknamesDialog) els.completedNicknamesDialog.addEventListener(
 
 let usersSyncedAt = 0;
 let usersSyncPromise = null;
+let lastVisitReportedAt = 0;
+const VISIT_REPORT_INTERVAL_MS = 10 * 60_000;
 
 async function syncUsersCount({ force = false } = {}) {
   if (!settings.workerUrl) return { ok: false, excluded: false };
@@ -1881,13 +1883,14 @@ async function syncUsersCount({ force = false } = {}) {
     try {
       const profile = readStoredProfile();
       let count;
-      if (profile) {
+      if (profile && (!profile.registered || Date.now() - lastVisitReportedAt >= VISIT_REPORT_INTERVAL_MS)) {
         const result = await registerCompletedSetup({
           workerUrl: settings.workerUrl,
           clientId: await getClientId(),
           nickname: profile.nickname,
         });
         if (!result) return { ok: false, excluded: false };
+        lastVisitReportedAt = Date.now();
         if (!profile.registered) saveProfile({ ...profile, registered: true });
         count = result.users;
         if (result.excluded) {

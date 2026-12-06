@@ -1,6 +1,9 @@
 const TELEGRAM_HOST = "https://t.me";
 const MAX_MESSAGES = 30;
-const CACHE_SECONDS = 180;
+// Кеш джерела: свіжі дані віддаємо без звернення до Telegram/API та без записів у KV.
+const CACHE_SECONDS = 600;
+// Ручне оновлення (refresh=1) обходить кеш лише якщо дані старші за цей поріг.
+const FORCE_REFRESH_MIN_SECONDS = 180;
 const OCR_FAILURE_CACHE_SECONDS = 15 * 60;
 const OCR_IMAGE_MAX_BYTES = 1_000_000;
 const OCR_TOTAL_TIMEOUT_MS = 55_000;
@@ -398,6 +401,23 @@ async function channelKey(username) {
   return `channel:${[...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
+function isCacheFresh(cached, force = false) {
+  if (!cached) return false;
+  const age = Date.now() - Date.parse(cached.fetchedAt);
+  if (!Number.isFinite(age)) return false;
+  return age < (force ? FORCE_REFRESH_MIN_SECONDS : CACHE_SECONDS) * 1000;
+}
+
+// Одночасні запити до того самого джерела в одному екземплярі Worker ділять один зовнішній запит.
+const inflightSources = new Map();
+function sharedFetch(key, task) {
+  const existing = inflightSources.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve().then(task).finally(() => inflightSources.delete(key));
+  inflightSources.set(key, promise);
+  return promise;
+}
+
 async function readCache(env, key) {
   if (!env.KV_BINDING) return null;
   try { return await env.KV_BINDING.get(key, "json"); } catch { return null; }
@@ -418,14 +438,17 @@ async function persistScheduleResult(cacheKey, parsed, env, cached = null) {
   const history = await readCache(env, historyKey);
   const result = mergeTelegramScheduleData(parsed, previous, history?.queues || []);
   await writeCache(env, cacheKey, result);
-  await writeCache(env, historyKey, { queues: result.knownQueues, updatedAt: result.fetchedAt }, null);
+  const knownQueues = result.knownQueues || [];
+  if (!history || JSON.stringify(history.queues || []) !== JSON.stringify(knownQueues)) {
+    await writeCache(env, historyKey, { queues: result.knownQueues, updatedAt: result.fetchedAt }, null);
+  }
   return result;
 }
 
 async function fetchChannel(username, env, { force = false } = {}) {
   const key = await channelKey(username);
   const cached = await readCache(env, key);
-  if (!force && cached && Date.now() - Date.parse(cached.fetchedAt) < CACHE_SECONDS * 1000) return cached;
+  if (isCacheFresh(cached, force)) return cached;
   let response;
   try {
     response = await fetch(`${TELEGRAM_HOST}/s/${encodeURIComponent(username)}`, {
@@ -542,7 +565,7 @@ async function fetchYasno(sourceId, env, { force = false } = {}) {
   const source = YASNO_SOURCE_BY_ID[sourceId];
   const cacheKey = `official:${sourceId}`;
   const cached = await readCache(env, cacheKey);
-  if (!force && cached && Date.now() - Date.parse(cached.fetchedAt) < CACHE_SECONDS * 1000) return cached;
+  if (isCacheFresh(cached, force)) return cached;
   try {
     const dsoId = sourceId.endsWith("dtem") ? "301" : "303";
     const payload = await fetchJson(`https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/3/dsos/${dsoId}/planned-outages`);
@@ -558,7 +581,7 @@ async function fetchCherkasy(env, { force = false } = {}) {
   const sourceId = "source-cherkasy";
   const cacheKey = `official:${sourceId}`;
   const cached = await readCache(env, cacheKey);
-  if (!force && cached && Date.now() - Date.parse(cached.fetchedAt) < CACHE_SECONDS * 1000) return cached;
+  if (isCacheFresh(cached, force)) return cached;
   try {
     const listing = await fetchJson(`${CHERKASY_API}/main?lang=uk&limit=10`);
     if (listing?.success !== true || !Array.isArray(listing.data)) throw new Error("Список дописів Черкасиобленерго має неочікуваний формат.");
@@ -741,7 +764,7 @@ async function fetchSumy(env, { force = false } = {}) {
   const sourceId = "source-sumy";
   const cacheKey = `official:${sourceId}`;
   const cached = await readCache(env, cacheKey);
-  if (!force && cached && Date.now() - Date.parse(cached.fetchedAt) < CACHE_SECONDS * 1000) return cached;
+  if (isCacheFresh(cached, force)) return cached;
   try {
     const response = await fetch(`${TELEGRAM_HOST}/s/${SUMY_CHANNEL}`, {
       headers: { "User-Agent": "Mozilla/5.0 (compatible; ShoPoSvitlu/1.0; +https://github.com/kdinya/sho-po-svitlu)" },
@@ -1309,7 +1332,10 @@ export async function handleRequest(request, env = {}) {
     return json({ error: "invalid_channel", message: error.message }, request, 400);
   }
   const force = url.searchParams.get("refresh") === "1";
-  const result = channel.sourceId ? await fetchOfficialSource(channel.sourceId, env, { force }) : await fetchChannel(channel.username, env, { force });
+  const sourceKey = channel.sourceId ? `official:${channel.sourceId}` : `channel:${channel.username.toLowerCase()}`;
+  const result = await sharedFetch(sourceKey, () => channel.sourceId
+    ? fetchOfficialSource(channel.sourceId, env, { force })
+    : fetchChannel(channel.username, env, { force }));
   if (result.error) return json(result, request, 502);
   return json(result, request);
 }
@@ -1317,11 +1343,8 @@ export async function handleRequest(request, env = {}) {
 export default {
   fetch: handleRequest,
   scheduled(controller, env, context) {
-    const username = env.DEFAULT_CHANNEL || "SvitloMalovyskivskohoRaionu";
-    context.waitUntil(fetchChannel(username, env, { force: true }));
-    // Cron працює кожні 5 хв; точний перерахунок користувачів — лише раз на годину.
-    if (new Date(controller?.scheduledTime ?? Date.now()).getUTCMinutes() < 5) {
-      context.waitUntil(recountUsers(env));
-    }
+    // Джерела графіків більше не опитуються за розкладом: вони оновлюються лише за запитом користувачів.
+    // Cron раз на годину лише перераховує лічильник користувачів.
+    context.waitUntil(recountUsers(env));
   },
 };
