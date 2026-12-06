@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import worker, {
   extractScheduleDates,
   handleRequest,
@@ -12,6 +13,8 @@ import worker, {
   extractEffectiveMinutes,
   preserveElapsedOutages,
   normalizeYasno,
+  normalizeMykolaiv,
+  normalizeLviv,
   parseCherkasyContent,
   parseSumyOcr,
   readSumySchedulePosts,
@@ -916,4 +919,112 @@ test("cron більше не опитує Telegram, а лише перерахо
     assert.equal(counter.calls, 0);
   });
   assert.equal(await kv.get("stats:users"), "1");
+});
+
+
+function kyivDateString(offsetDays = 0) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Kyiv", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const get = (type) => Number(parts.find((part) => part.type === type).value);
+  const date = new Date(Date.UTC(get("year"), get("month") - 1, get("day") + offsetDays));
+  return date.toISOString().slice(0, 10);
+}
+
+function yasnoPayload(queueNames) {
+  const entry = (offsetDays) => ({
+    status: "ScheduleApplies",
+    date: `${kyivDateString(offsetDays)}T00:00:00+02:00`,
+    slots: [{ start: 0, end: 600, type: "NotPlanned" }, { start: 600, end: 720, type: "Definite" }, { start: 720, end: 1440, type: "NotPlanned" }],
+  });
+  return Object.fromEntries(queueNames.map((queue) => [queue, { today: entry(0), tomorrow: entry(1), updatedOn: "2026-12-06T10:00:00+00:00" }]));
+}
+
+const DNEM_18_QUEUES = Array.from({ length: 18 }, (_, index) => `${index + 1}.1`);
+const LEGACY_12_QUEUES = Array.from({ length: 12 }, (_, index) => `${Math.floor(index / 2) + 1}.${index % 2 + 1}`);
+
+test("ДнЕМ: приймає нову схему з 18 черг і стару з 12, ЦЕК лишається строгим", () => {
+  const dnem = normalizeYasno(yasnoPayload(DNEM_18_QUEUES), "source-dnipro-dtem");
+  const [date] = Object.keys(dnem.schedules);
+  assert.equal(Object.keys(dnem.schedules[date].queues).length, 18);
+  assert.deepEqual(dnem.schedules[date].queues["18.1"], [{ start: 600, end: 720 }]);
+  assert.equal(Object.keys(normalizeYasno(yasnoPayload(LEGACY_12_QUEUES), "source-dnipro-dtem").schedules[date].queues).length, 12);
+  assert.throws(() => normalizeYasno(yasnoPayload(DNEM_18_QUEUES), "source-dnipro-cek"), /відсутні черги/);
+  assert.throws(() => normalizeYasno(yasnoPayload(LEGACY_12_QUEUES.slice(1)), "source-dnipro-cek"), /відсутні черги/);
+  assert.throws(() => normalizeYasno(yasnoPayload(DNEM_18_QUEUES.slice(0, 5)), "source-dnipro-dtem"), /відсутні черги/);
+});
+
+test("ДнЕМ через API: у відповіді рівно 18 черг без зайвих старих черг і з правильним knownQueues", async () => {
+  const kv = memoryKv();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify(yasnoPayload(DNEM_18_QUEUES)));
+  try {
+    const url = "https://worker.example/api/schedule?channel=" + encodeURIComponent("https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/3/dsos/301/planned-outages");
+    const result = await (await handleRequest(new Request(url), { KV_BINDING: kv })).json();
+    assert.deepEqual(result.knownQueues, DNEM_18_QUEUES);
+    for (const schedule of Object.values(result.schedules)) assert.deepEqual(Object.keys(schedule.queues).sort(), [...DNEM_18_QUEUES].sort());
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+function fixture(name) {
+  return JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"));
+}
+
+test("Миколаївобленерго: розбирає реальні відповіді API у 12 черг ГПВ", () => {
+  const now = new Date("2026-10-17T09:00:00Z");
+  const result = normalizeMykolaiv(fixture("mykolaiv_queues"), fixture("mykolaiv_series"), fixture("mykolaiv_active"), now);
+  assert.equal(result.channel, "source-mykolaiv");
+  assert.deepEqual(Object.keys(result.schedules), ["2026-10-17"]);
+  const { queues, postedAt } = result.schedules["2026-10-17"];
+  assert.equal(Object.keys(queues).length, 12);
+  assert.deepEqual(queues["1.1"], [{ start: 600, end: 750 }]);
+  assert.deepEqual(queues["4.1"], [{ start: 750, end: 960 }]);
+  assert.deepEqual(queues["6.2"], [{ start: 1170, end: 1350 }]);
+  assert.equal(postedAt, "2026-10-17T07:42:53.000Z");
+});
+
+test("Миколаївобленерго: невідомий тип клітинки, чужа дата чи неповний список черг не показуються", () => {
+  const now = new Date("2026-10-17T09:00:00Z");
+  const queues = fixture("mykolaiv_queues");
+  const series = fixture("mykolaiv_series");
+  const active = fixture("mykolaiv_active");
+  const broken = structuredClone(active);
+  broken[0].series[0].type = "SOMETHING_NEW";
+  assert.deepEqual(normalizeMykolaiv(queues, series, broken, now).schedules, {});
+  assert.deepEqual(normalizeMykolaiv(queues, series, active, new Date("2026-10-20T09:00:00Z")).schedules, {});
+  assert.throws(() => normalizeMykolaiv(queues.slice(1), series, active, now), /відсутні черги/);
+  assert.throws(() => normalizeMykolaiv({}, series, active, now), /некоректні/);
+});
+
+test("Львівобленерго: розбирає текстовий графік із реальної відповіді API", () => {
+  const now = new Date("2026-10-17T09:00:00Z");
+  const result = normalizeLviv(fixture("loe_menu"), now);
+  assert.equal(result.channel, "source-lviv");
+  assert.deepEqual(Object.keys(result.schedules), ["2026-10-17"]);
+  const { queues, postedAt } = result.schedules["2026-10-17"];
+  assert.equal(Object.keys(queues).length, 12);
+  assert.deepEqual(queues["1.1"], [{ start: 1200, end: 1350 }]);
+  assert.deepEqual(queues["4.2"], [{ start: 600, end: 720 }, { start: 1260, end: 1350 }]);
+  assert.equal(postedAt, "2026-10-17T07:59:00.000Z");
+});
+
+test("Львівобленерго: «електроенергія є», перехід через північ; нерозпізнана група скасовує день", () => {
+  const html = (mutate) => {
+    const lines = LEGACY_12_QUEUES.map((queue) => `<p>Група ${queue}. Електроенергії немає з 10:00 до 12:00.</p>`);
+    return `<div><p><b>Графік погодинних відключень на 17.10.2026</b></p>${mutate(lines).join("")}</div>`;
+  };
+  const menu = (rawHtml) => ({ "hydra:member": [{ type: "photo-grafic", menuItems: [{ rawHtml }] }] });
+  const now = new Date("2026-10-17T09:00:00Z");
+  const ok = normalizeLviv(menu(html((lines) => { lines[0] = "<p>Група 1.1. Електроенергія є.</p>"; lines[1] = "<p>Група 1.2. Електроенергії немає з 21:00 до 02:00.</p>"; return lines; })), now);
+  assert.deepEqual(ok.schedules["2026-10-17"].queues["1.1"], []);
+  assert.deepEqual(ok.schedules["2026-10-17"].queues["1.2"], [{ start: 1260, end: 1440 }]);
+  assert.deepEqual(normalizeLviv(menu(html((lines) => { lines[3] = "<p>Група 2.2. Інформація уточнюється.</p>"; return lines; })), now).schedules, {});
+  assert.deepEqual(normalizeLviv(menu(html((lines) => lines.slice(1))), now).schedules, {});
+  assert.throws(() => normalizeLviv({ "hydra:member": [] }, now), /немає меню/);
+});
+
+test("normalizeChannel: розпізнає офіційні джерела Миколаївобленерго та Львівобленерго", () => {
+  assert.equal(normalizeChannel("https://off.energy.mk.ua/api/v2/schedule/active").sourceId, "source-mykolaiv");
+  assert.equal(normalizeChannel("https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic").sourceId, "source-lviv");
+  assert.throws(() => normalizeChannel("https://off.energy.mk.ua/api/other"));
 });

@@ -10,10 +10,16 @@ const OCR_TOTAL_TIMEOUT_MS = 55_000;
 const MAX_OCR_KEYS = 50;
 const SUMY_OCR_CACHE_VERSION = "v2";
 const EXPECTED_QUEUES = Array.from({ length: 12 }, (_, index) => `${Math.floor(index / 2) + 1}.${index % 2 + 1}`);
+// Деякі оператори мають інший набір черг (наприклад, ДнЕМ з 26.11.2026 — 18 черг 1.1–18.1).
+const QUEUE_ID_PATTERN = /^\d{1,3}\.\d{1,2}$/;
+const MAX_DYNAMIC_QUEUES = 60;
 const YASNO_SOURCE_BY_ID = {
-  "source-dnipro-dtem": { title: "ДТЕК Дніпровські електромережі (ДнЕМ)", url: "https://static.yasno.ua/dnipro/outages" },
-  "source-dnipro-cek": { title: "ЦЕК · Дніпропетровська область", url: "https://static.yasno.ua/dnipro/outages" },
+  // dynamicQueues: набір черг береться з відповіді (ДнЕМ змінив схему черг), інакше потрібні рівно 12 черг 1.1–6.2.
+  "source-dnipro-dtem": { title: "ДТЕК Дніпровські електромережі (ДнЕМ)", url: "https://static.yasno.ua/dnipro/outages", dsoId: "301", dynamicQueues: true },
+  "source-dnipro-cek": { title: "ЦЕК · Дніпропетровська область", url: "https://static.yasno.ua/dnipro/outages", dsoId: "303" },
 };
+const MYKOLAIV_API = "https://off.energy.mk.ua/api";
+const LVIV_MENU_URL = "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic";
 const CHERKASY_API = "https://www.cherkasyoblenergo.com/api/v1/posts";
 const SUMY_CHANNEL = "SumyEnergo";
 const TIME_ZONE = "Europe/Kyiv";
@@ -46,6 +52,12 @@ export function normalizeChannel(input) {
     if (parsed.origin === "https://app.yasno.ua" && /^\/api\/blackout-service\/public\/shutdowns\/regions\/3\/dsos\/(?:301|303)\/planned-outages$/.test(parsed.pathname)) {
       const username = parsed.pathname.includes("/301/") ? "source-dnipro-dtem" : "source-dnipro-cek";
       return { username, url: parsed.toString(), sourceId: username };
+    }
+    if (parsed.origin === "https://off.energy.mk.ua" && parsed.pathname === "/api/v2/schedule/active") {
+      return { username: "source-mykolaiv", url: "https://off.energy.mk.ua/api/v2/schedule/active", sourceId: "source-mykolaiv" };
+    }
+    if (parsed.origin === "https://api.loe.lviv.ua" && parsed.pathname === "/api/menus") {
+      return { username: "source-lviv", url: LVIV_MENU_URL, sourceId: "source-lviv" };
     }
     if (parsed.origin === "https://www.cherkasyoblenergo.com" && parsed.pathname === "/api/v1/posts/main") {
       return { username: "source-cherkasy", url: "https://www.cherkasyoblenergo.com/api/v1/posts/main?lang=uk&limit=10", sourceId: "source-cherkasy" };
@@ -276,7 +288,7 @@ export function preserveElapsedOutages(previousPeriods, currentPeriods = [], now
   return mergeIntervals([...preserved, ...currentAndFuture]);
 }
 
-export function mergeTelegramScheduleData(current, previous, historicalQueues = []) {
+export function mergeTelegramScheduleData(current, previous, historicalQueues = [], { queues: universe = EXPECTED_QUEUES } = {}) {
   const schedules = {};
   const fetchedAt = new Date(current.fetchedAt);
   for (const date of [current.today, current.tomorrow]) {
@@ -284,10 +296,10 @@ export function mergeTelegramScheduleData(current, previous, historicalQueues = 
     const old = previous?.schedules?.[date];
     const effectiveMinutes = extractEffectiveMinutes(fresh?.messageText, fresh?.postedAt, kyivMinutes(fetchedAt));
     const queueNames = new Set([
-      ...EXPECTED_QUEUES,
+      ...universe,
       ...Object.keys(old?.queues || {}),
       ...Object.keys(fresh?.queues || {}),
-    ]);
+    ].filter((queue) => universe.includes(queue)));
     const queues = {};
     for (const queue of queueNames) {
       if (fresh?.queues && Object.hasOwn(fresh.queues, queue)) {
@@ -311,7 +323,7 @@ export function mergeTelegramScheduleData(current, previous, historicalQueues = 
     ...(previous?.knownQueues || []),
     ...(current.knownQueues || []),
     ...Object.values(schedules).flatMap((schedule) => Object.keys(schedule.queues || {})),
-  ].filter((queue) => EXPECTED_QUEUES.includes(queue)));
+  ].filter((queue) => universe.includes(queue)));
   return { ...current, schedules, knownQueues: [...knownQueues].sort(compareQueueNames) };
 }
 
@@ -432,11 +444,11 @@ async function writeCache(env, key, value, expirationTtl = 86400) {
   } catch { /* The live API still works if KV is temporarily unavailable. */ }
 }
 
-async function persistScheduleResult(cacheKey, parsed, env, cached = null) {
+async function persistScheduleResult(cacheKey, parsed, env, cached = null, options = {}) {
   const previous = cached ?? await readCache(env, cacheKey);
   const historyKey = `queues:${cacheKey.replace(/^(?:channel|official):/, "")}`;
   const history = await readCache(env, historyKey);
-  const result = mergeTelegramScheduleData(parsed, previous, history?.queues || []);
+  const result = mergeTelegramScheduleData(parsed, previous, history?.queues || [], options);
   await writeCache(env, cacheKey, result);
   const knownQueues = result.knownQueues || [];
   if (!history || JSON.stringify(history.queues || []) !== JSON.stringify(knownQueues)) {
@@ -482,19 +494,26 @@ function validQueueName(queue) {
   return EXPECTED_QUEUES.includes(queue);
 }
 
-function normalizeYasno(payload, sourceId, now = new Date()) {
+function yasnoQueueNames(payload, sourceId) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("YASNO повернув некоректні дані.");
-  const queueNames = Object.keys(payload).filter(validQueueName);
-  if (queueNames.length !== EXPECTED_QUEUES.length || EXPECTED_QUEUES.some((queue) => !payload[queue])) {
-    throw new Error("У графіку YASNO відсутні черги. Дані не показано.");
+  const found = Object.keys(payload).filter((queue) => QUEUE_ID_PATTERN.test(queue) && payload[queue] && typeof payload[queue] === "object");
+  if (YASNO_SOURCE_BY_ID[sourceId]?.dynamicQueues) {
+    if (found.length < EXPECTED_QUEUES.length || found.length > MAX_DYNAMIC_QUEUES) throw new Error("У графіку YASNO відсутні черги. Дані не показано.");
+    return found.sort(compareQueueNames);
   }
+  if (found.filter(validQueueName).length !== EXPECTED_QUEUES.length) throw new Error("У графіку YASNO відсутні черги. Дані не показано.");
+  return [...EXPECTED_QUEUES];
+}
+
+function normalizeYasno(payload, sourceId, now = new Date()) {
+  const queueNames = yasnoQueueNames(payload, sourceId);
   const schedules = {};
   const expectedDates = { today: dateInKyiv(now), tomorrow: datePlusOne(dateInKyiv(now)) };
   for (const dayKey of ["today", "tomorrow"]) {
     const perQueue = {};
     let scheduleDate = null;
     let complete = true;
-    for (const queue of EXPECTED_QUEUES) {
+    for (const queue of queueNames) {
       const day = payload[queue]?.[dayKey];
       if (!day || day.status !== "ScheduleApplies") { complete = false; break; }
       const date = typeof day.date === "string" ? day.date.slice(0, 10) : "";
@@ -514,7 +533,7 @@ function normalizeYasno(payload, sourceId, now = new Date()) {
       if (!complete || cursor !== 1440) { complete = false; break; }
       perQueue[queue] = outages;
     }
-    if (complete && scheduleDate) schedules[scheduleDate] = { date: scheduleDate, queues: perQueue, postedAt: payload["1.1"]?.updatedOn || null };
+    if (complete && scheduleDate) schedules[scheduleDate] = { date: scheduleDate, queues: perQueue, postedAt: payload[queueNames[0]]?.updatedOn || null };
   }
   const today = dateInKyiv(now);
   const tomorrow = datePlusOne(today);
@@ -567,11 +586,10 @@ async function fetchYasno(sourceId, env, { force = false } = {}) {
   const cached = await readCache(env, cacheKey);
   if (isCacheFresh(cached, force)) return cached;
   try {
-    const dsoId = sourceId.endsWith("dtem") ? "301" : "303";
-    const payload = await fetchJson(`https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/3/dsos/${dsoId}/planned-outages`);
+    const payload = await fetchJson(`https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/3/dsos/${source.dsoId}/planned-outages`);
     const result = normalizeYasno(payload, sourceId);
     if (!Object.keys(result.schedules).length) throw new Error("YASNO ще не опублікував перевірений графік на сьогодні або завтра.");
-    return persistScheduleResult(cacheKey, result, env, cached);
+    return persistScheduleResult(cacheKey, result, env, cached, { queues: yasnoQueueNames(payload, sourceId) });
   } catch (error) {
     return cached ? { ...cached, stale: true, warning: error.message } : { error: "official_source_unavailable", message: error.message || "Не вдалося отримати графік з YASNO." };
   }
@@ -877,14 +895,173 @@ async function fetchSumy(env, { force = false } = {}) {
   }
 }
 
+function dayTimeInKyivToIso(year, month, day, hour, minute) {
+  const naive = Date.UTC(year, month - 1, day, hour, minute);
+  let utc = naive;
+  for (let index = 0; index < 2; index += 1) {
+    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(utc));
+    const get = (type) => Number(parts.find((part) => part.type === type).value);
+    utc += naive - Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"));
+  }
+  return new Date(utc).toISOString();
+}
+
+function htmlToLines(html) {
+  return String(html)
+    .replace(/<\s*br\s*\/?>|<\/(?:p|div|li|tr|h\d)>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;|&#160;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+    .split("\n").map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean);
+}
+
+// Миколаївобленерго: черги ГПВ, 48 півгодинних слотів і доба графіка (https://off.energy.mk.ua/api).
+const MYKOLAIV_TIME_PATTERN = /^(\d{2}):(\d{2})(?::\d{2})?$/;
+const MYKOLAIV_OFF_TYPES = new Set(["OFF", "SURE_OFF", "PROBABLY_OFF"]);
+
+function normalizeMykolaiv(queuesPayload, seriesPayload, activePayload, now = new Date()) {
+  if (![queuesPayload, seriesPayload, activePayload].every((value) => Array.isArray(value) && value.length <= 5000)) {
+    throw new Error("Миколаївобленерго повернуло некоректні дані.");
+  }
+  const groups = new Map();
+  for (const item of queuesPayload) {
+    if (item && Number.isInteger(item.id) && typeof item.name === "string" && validQueueName(item.name)) groups.set(item.id, item.name);
+  }
+  if (new Set(groups.values()).size !== EXPECTED_QUEUES.length) throw new Error("У графіку Миколаївобленерго відсутні черги. Дані не показано.");
+  const slots = new Map();
+  for (const item of seriesPayload) {
+    const start = MYKOLAIV_TIME_PATTERN.exec(String(item?.start));
+    const end = MYKOLAIV_TIME_PATTERN.exec(String(item?.end));
+    if (!Number.isInteger(item?.id) || !start || !end) continue;
+    const from = Number(start[1]) * 60 + Number(start[2]);
+    const to = Number(end[1]) * 60 + Number(end[2]) || 1440;
+    if (to > from && to <= 1440) slots.set(item.id, { start: from, end: to });
+  }
+  if (!slots.size) throw new Error("У графіку Миколаївобленерго відсутні часові слоти. Дані не показано.");
+  const today = dateInKyiv(now);
+  const tomorrow = datePlusOne(today);
+  const schedules = {};
+  for (const day of activePayload) {
+    const fromMs = Date.parse(String(day?.from).replace(/(\.\d{3})\d+/, "$1"));
+    if (!Number.isFinite(fromMs) || !Array.isArray(day.series) || day.series.length > 5000) continue;
+    const date = dateInKyiv(new Date(fromMs + 3 * 3600_000));
+    if (date !== today && date !== tomorrow) continue;
+    const periods = Object.fromEntries(EXPECTED_QUEUES.map((queue) => [queue, []]));
+    let cells = 0;
+    let complete = true;
+    let postedMs = 0;
+    for (const cell of day.series) {
+      const queue = groups.get(cell?.outage_queue_id);
+      if (!queue) continue; // інші типи черг (СГАВ тощо) — не погодинний графік
+      const slot = slots.get(cell.time_series_id);
+      if (!slot || (cell.type !== "ENABLE" && !MYKOLAIV_OFF_TYPES.has(cell.type))) { complete = false; break; }
+      cells += 1;
+      const updated = Date.parse(String(cell.updated_at ?? cell.created_at).replace(/(\.\d{3})\d+/, "$1"));
+      if (Number.isFinite(updated)) postedMs = Math.max(postedMs, updated);
+      // PROBABLY_OFF («можливе відключення») показуємо як відключення, щоб не заспокоювати користувача помилково.
+      if (cell.type !== "ENABLE") periods[queue].push({ start: slot.start, end: slot.end });
+    }
+    if (!complete || !cells) continue;
+    for (const queue of EXPECTED_QUEUES) periods[queue] = mergeIntervals(periods[queue]);
+    schedules[date] = { date, queues: periods, postedAt: postedMs ? new Date(postedMs).toISOString() : null };
+  }
+  return normalizedSchedule({ sourceId: "source-mykolaiv", title: "Миколаївобленерго · офіційний графік", sourceUrl: "https://off.energy.mk.ua/", schedules, fetchedAt: now.toISOString() });
+}
+
+// Львівобленерго: текстовий графік у rawHtml меню photo-grafic («Група 4.2. Електроенергії немає з 10:00 до 12:00»).
+const LVIV_INTERVAL = /(\d{1,2}):(\d{2})\s*(?:до|[-–—])\s*(\d{1,2}):(\d{2})/g;
+// У JavaScript \b не працює з кирилицею, тому межу слова задаємо через \p{L}.
+const LVIV_POWER_ON = /електроенергія\s+є(?![\p{L}\d])|відключень\s+(?:немає|не\s+(?:буде|заплановано|передбачено|планується))(?![\p{L}\d])/iu;
+
+function parseLvivDay(rawHtml) {
+  if (typeof rawHtml !== "string" || !rawHtml.trim() || rawHtml.length > 100_000) return null;
+  const lines = htmlToLines(rawHtml);
+  const text = lines.join("\n");
+  const header = text.match(/графік[^\n]{0,200}?(?:^|\s)на\s+(\d{1,2})\.(\d{1,2})\.(\d{4})/i);
+  if (!header || !isValidDate(Number(header[3]), Number(header[2]), Number(header[1]))) return null;
+  const date = `${header[3]}-${header[2].padStart(2, "0")}-${header[1].padStart(2, "0")}`;
+  const updated = text.match(/станом\s+на\s+(\d{1,2}):(\d{2})\s+(\d{1,2})\.(\d{1,2})\.(\d{4})/i);
+  const postedAt = updated && isValidDate(Number(updated[5]), Number(updated[4]), Number(updated[3]))
+    ? dayTimeInKyivToIso(Number(updated[5]), Number(updated[4]), Number(updated[3]), Number(updated[1]), Number(updated[2])) : null;
+  const queues = {};
+  const unreadable = new Set();
+  for (const line of lines) {
+    const match = line.match(/Груп[аи]\s+(\d)\s*\.\s*(\d)\.?\s*(.*)$/i);
+    if (!match) continue;
+    const queue = `${match[1]}.${match[2]}`;
+    if (!validQueueName(queue)) continue;
+    const intervals = [];
+    let valid = true;
+    const rest = match[3].replace(LVIV_INTERVAL, (_, h1, m1, h2, m2) => {
+      const start = Number(h1) * 60 + Number(m1);
+      let end = Number(h2) * 60 + Number(m2);
+      if (Number(h1) > 24 || Number(h2) > 24 || Number(m1) > 59 || Number(m2) > 59 || start >= 1440 || start === end) valid = false;
+      if (end <= start) end = 1440; // відключення через північ: решта належить графіку наступної доби
+      intervals.push({ start, end });
+      return " ";
+    });
+    unreadable.delete(queue);
+    if (!valid || /\d{1,2}:\d{2}/.test(rest)) unreadable.add(queue);
+    else if (intervals.length) queues[queue] = mergeIntervals(intervals);
+    else if (LVIV_POWER_ON.test(match[3])) queues[queue] = [];
+    else unreadable.add(queue);
+  }
+  if (unreadable.size || EXPECTED_QUEUES.some((queue) => !queues[queue])) return null;
+  return { date, queues, postedAt };
+}
+
+function normalizeLviv(payload, now = new Date()) {
+  const menus = Array.isArray(payload) ? payload : payload?.["hydra:member"];
+  if (!Array.isArray(menus) || menus.length > 100) throw new Error("Львівобленерго повернуло некоректні дані.");
+  const menu = menus.find((item) => item && item.type === "photo-grafic");
+  if (!menu) throw new Error("У відповіді Львівобленерго немає меню з графіком.");
+  const today = dateInKyiv(now);
+  const tomorrow = datePlusOne(today);
+  const schedules = {};
+  for (const item of Array.isArray(menu.menuItems) ? menu.menuItems : []) {
+    const day = parseLvivDay(item?.rawHtml);
+    if (!day || (day.date !== today && day.date !== tomorrow)) continue;
+    const previous = schedules[day.date];
+    if (!previous || !previous.postedAt || (day.postedAt && day.postedAt > previous.postedAt)) schedules[day.date] = { date: day.date, queues: day.queues, postedAt: day.postedAt };
+  }
+  return normalizedSchedule({ sourceId: "source-lviv", title: "Львівобленерго · офіційний графік", sourceUrl: "https://www.loe.lviv.ua/", schedules, fetchedAt: now.toISOString() });
+}
+
+async function fetchStructuredSource(sourceId, env, { force = false } = {}, load) {
+  const cacheKey = `official:${sourceId}`;
+  const cached = await readCache(env, cacheKey);
+  if (isCacheFresh(cached, force)) return cached;
+  try {
+    const result = await load();
+    if (!Object.keys(result.schedules).length) throw new Error("Оператор ще не опублікував перевірений графік на сьогодні або завтра.");
+    return persistScheduleResult(cacheKey, result, env, cached);
+  } catch (error) {
+    return cached ? { ...cached, stale: true, warning: error.message } : { error: "official_source_unavailable", message: error.message || "Не вдалося отримати графік від оператора." };
+  }
+}
+
+function fetchMykolaiv(env, options) {
+  return fetchStructuredSource("source-mykolaiv", env, options, async () => {
+    const queues = await fetchJson(`${MYKOLAIV_API}/outage-queue/by-type/3`);
+    const series = await fetchJson(`${MYKOLAIV_API}/schedule/time-series`);
+    const active = await fetchJson(`${MYKOLAIV_API}/v2/schedule/active`);
+    return normalizeMykolaiv(queues, series, active);
+  });
+}
+
+function fetchLviv(env, options) {
+  return fetchStructuredSource("source-lviv", env, options, async () => normalizeLviv(await fetchJson(LVIV_MENU_URL, { maxBytes: 2_000_000 })));
+}
+
 async function fetchOfficialSource(sourceId, env, { force = false } = {}) {
   if (YASNO_SOURCE_BY_ID[sourceId]) return fetchYasno(sourceId, env, { force });
   if (sourceId === "source-cherkasy") return fetchCherkasy(env, { force });
   if (sourceId === "source-sumy") return fetchSumy(env, { force });
+  if (sourceId === "source-mykolaiv") return fetchMykolaiv(env, { force });
+  if (sourceId === "source-lviv") return fetchLviv(env, { force });
   return { error: "official_source_unavailable", message: "Офіційне джерело не налаштоване." };
 }
 
-export { normalizeYasno, parseCherkasyContent, parseSumyOcr, readSumySchedulePosts, readLimitedResponseBytes, callOcrSpace };
+export { normalizeYasno, normalizeMykolaiv, normalizeLviv, parseCherkasyContent, parseSumyOcr, readSumySchedulePosts, readLimitedResponseBytes, callOcrSpace };
 
 export function normalizeSetupNickname(input) {
   if (typeof input !== "string") throw new Error("Введіть свій нік.");
