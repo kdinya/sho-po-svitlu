@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
+import worker, {
   extractScheduleDates,
   handleRequest,
   normalizeChannel,
@@ -294,6 +294,7 @@ test("після часткового виправлення скасовує н
     assert.deepEqual(first.schedules[scheduleDate].queues["4.1"], []);
 
     stage = 1;
+    ageSourceCaches(kv, 240);
     const correctionResponse = await handleRequest(new Request(`${url}&refresh=1`), { KV_BINDING: kv });
     const result = await correctionResponse.json();
     assert.equal(Object.keys(result.schedules[scheduleDate].queues).length, 12);
@@ -303,6 +304,7 @@ test("після часткового виправлення скасовує н
     assert.equal(result.knownQueues.length, 12);
 
     stage = 2;
+    ageSourceCaches(kv, 240);
     const tomorrowResponse = await handleRequest(new Request(`${url}&refresh=1`), { KV_BINDING: kv });
     const tomorrowResult = await tomorrowResponse.json();
     assert.equal(Object.keys(tomorrowResult.schedules[tomorrowResult.tomorrow].queues).length, 12);
@@ -466,6 +468,15 @@ test("OCR lock serializes same-image work and rotates the selected key", async (
   const tooMany = await claim("d".repeat(64), 51);
   assert.equal(tooMany.status, 400);
 });
+
+function ageSourceCaches(kv, seconds) {
+  for (const [key, value] of kv.entries) {
+    if (!/^(?:channel|official):/.test(key)) continue;
+    const data = JSON.parse(value);
+    data.fetchedAt = new Date(Date.parse(data.fetchedAt) - seconds * 1000).toISOString();
+    kv.entries.set(key, JSON.stringify(data));
+  }
+}
 
 function ping(id) {
   return new Request("https://worker.example/api/ping", { method: "POST", body: JSON.stringify({ id }) });
@@ -825,4 +836,84 @@ test("/api/complete-setup: stores lastSeen on registration and refreshes it on l
   await register();
   const [updated] = await list();
   assert.ok(Date.parse(updated.lastSeen) > Date.parse(old));
+});
+
+
+function freshChannelHtml() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Kyiv", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
+  const get = (type) => parts.find((part) => part.type === type)?.value;
+  const dateText = `${get("day")}.${get("month")}.${get("year")}`;
+  const queues = Array.from({ length: 12 }, (_, index) => `Черга ${Math.floor(index / 2) + 1}.${index % 2 + 1}: ${String(2 + index * 2).padStart(2, "0")}-${String(3 + index * 2).padStart(2, "0")}`).join("\n");
+  return `<html><head><meta property="og:title" content="Тест"></head><body>${messageBlock(`${dateText} графік\n${queues}`, now.toISOString(), 1)}</body></html>`;
+}
+
+async function withCountedFetch(run) {
+  const originalFetch = globalThis.fetch;
+  const counter = { calls: 0 };
+  globalThis.fetch = async () => {
+    counter.calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return new Response(freshChannelHtml());
+  };
+  try { await run(counter); } finally { globalThis.fetch = originalFetch; }
+}
+
+const SCHEDULE_URL = "https://worker.example/api/schedule?channel=example_channel";
+
+test("кеш джерела: свіжі дані не викликають Telegram, а ручне оновлення обмежене порогом", async () => {
+  const kv = memoryKv();
+  await withCountedFetch(async (counter) => {
+    await handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv });
+    assert.equal(counter.calls, 1);
+    await handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv });
+    await handleRequest(new Request(`${SCHEDULE_URL}&refresh=1`), { KV_BINDING: kv });
+    assert.equal(counter.calls, 1);
+
+    ageSourceCaches(kv, 240); // старше порогу ручного оновлення, але в межах кешу
+    await handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv });
+    assert.equal(counter.calls, 1);
+    await handleRequest(new Request(`${SCHEDULE_URL}&refresh=1`), { KV_BINDING: kv });
+    assert.equal(counter.calls, 2);
+
+    ageSourceCaches(kv, 700); // кеш прострочений
+    await handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv });
+    assert.equal(counter.calls, 3);
+  });
+});
+
+test("одночасні запити до одного джерела ділять один запит до Telegram", async () => {
+  const kv = memoryKv();
+  await withCountedFetch(async (counter) => {
+    const responses = await Promise.all(Array.from({ length: 10 }, () => handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv })));
+    assert.ok(responses.every((response) => response.status === 200));
+    assert.equal(counter.calls, 1);
+  });
+});
+
+test("історія черг у KV не переписується, якщо список черг не змінився", async () => {
+  const kv = memoryKv();
+  const writes = [];
+  const originalPut = kv.put;
+  kv.put = async (key, value, options) => { writes.push(key); return originalPut.call(kv, key, value, options); };
+  await withCountedFetch(async () => {
+    await handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv });
+    ageSourceCaches(kv, 700);
+    writes.length = 0;
+    await handleRequest(new Request(SCHEDULE_URL), { KV_BINDING: kv });
+    assert.equal(writes.filter((key) => key.startsWith("channel:")).length, 1);
+    assert.equal(writes.filter((key) => key.startsWith("queues:")).length, 0);
+  });
+});
+
+test("cron більше не опитує Telegram, а лише перераховує користувачів", async () => {
+  const kv = memoryKv();
+  kv.entries.set("user:aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb", "1");
+  const waits = [];
+  await withCountedFetch(async (counter) => {
+    worker.scheduled({ scheduledTime: Date.now() }, { KV_BINDING: kv }, { waitUntil: (promise) => waits.push(promise) });
+    await Promise.all(waits);
+    assert.equal(counter.calls, 0);
+  });
+  assert.equal(await kv.get("stats:users"), "1");
 });
